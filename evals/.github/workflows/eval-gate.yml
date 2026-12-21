@@ -1,0 +1,75 @@
+name: Atlas Commerce AI Eval Regression Gate
+
+on:
+  pull_request:
+    paths:
+      - "prompts/**"
+      - "irreplaceable-os/evals/**"
+      - "irreplaceable-os/rag-hybrid/**"
+      - "irreplaceable-os/security-and-cost/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  eval-regression-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run deterministic eval & schema unit tests
+        run: python -m pytest -q irreplaceable-os/evals/tests
+
+      - name: Run Promptfoo Golden Eval Suite (Pinned Version)
+        working-directory: irreplaceable-os/evals
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MODEL_GATEWAY_URL: ${{ vars.MODEL_GATEWAY_URL }}
+        run: npx --yes promptfoo@0.114.0 eval -c promptfooconfig.yaml --output eval-results.json
+
+      - name: Enforce >= 95% Pass Rate & <= 2% Max Regression Gate
+        working-directory: irreplaceable-os/evals
+        run: |
+          python - <<'PY'
+          import json, sys
+
+          MIN_PASS_RATE = 0.95
+          BASELINE_PASS_RATE = 0.97
+          MAX_REGRESSION_DROP = 0.02
+
+          with open("eval-results.json", "r", encoding="utf-8") as fh:
+              report = json.load(fh)
+
+          stats = report["results"]["stats"]
+          total = stats["successes"] + stats["failures"]
+          pass_rate = stats["successes"] / total if total else 0.0
+          drop = BASELINE_PASS_RATE - pass_rate
+
+          print(f"Eval pass rate: {pass_rate:.2%} ({stats['successes']}/{total}), baseline drop: {drop:.2%}")
+          if pass_rate < MIN_PASS_RATE or drop > MAX_REGRESSION_DROP:
+              print("GATE FAILED: Quality threshold or regression budget violated.")
+              sys.exit(1)
+          print("GATE PASSED: Safe to merge.")
+          PY
+
+      - name: Upload Eval Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-eval-results
+          path: irreplaceable-os/evals/eval-results.json

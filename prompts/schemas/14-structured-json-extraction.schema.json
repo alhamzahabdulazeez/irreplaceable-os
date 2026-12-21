@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas-commerce.local/schemas/14-structured-json-extraction.schema.json",
+  "title": "Atlas Commerce Structured Invoice Extraction",
+  "description": "Strict JSON Schema for Template #14 structured extraction with null escape hatches.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "invoice_number",
+    "vendor_name",
+    "invoice_date",
+    "currency",
+    "subtotal_minor",
+    "tax_minor",
+    "printed_total_minor",
+    "items",
+    "math_check_passed",
+    "notes"
+  ],
+  "properties": {
+    "invoice_number": {
+      "type": ["string", "null"]
+    },
+    "vendor_name": {
+      "type": ["string", "null"]
+    },
+    "invoice_date": {
+      "type": ["string", "null"],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "currency": {
+      "type": ["string", "null"],
+      "enum": ["IQD", "USD", "SAR", "AED", "EUR", null]
+    },
+    "subtotal_minor": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "tax_minor": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "printed_total_minor": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "qty", "unit_price_minor"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "qty": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "unit_price_minor": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "math_check_passed": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": ["string", "null"]
+    }
+  }
+}
