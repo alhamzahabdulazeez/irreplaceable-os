@@ -7,7 +7,7 @@ locked Atlas Commerce inventory tables (`branches`, `products`,
 
 Security guarantees:
 - Strict read-only SQLite connection (`mode=ro` + `PRAGMA query_only = ON`)
-- Mandatory `tenant_id` scoping on every query (blocks cross-tenant IDOR)
+- Server-bound `tenant_id` (CLI `--tenant-id` or `ATLAS_TENANT_ID` env var) — NEVER accepted from untrusted LLM tool arguments (blocks cross-tenant IDOR under indirect prompt injection)
 - Parameterized SQL statements only (blocks SQL injection)
 - Soft-deleted rows (`deleted_at IS NOT NULL`) excluded from all responses
 - Bounded result limits (1..100) to protect context budgets
@@ -17,32 +17,32 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
-PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "atlas-commerce-inventory-mcp", "version": "1.0.0"}
+PROTOCOL_VERSION = "2025-06-18"
+SERVER_INFO = {"name": "atlas-inventory-ro", "version": "1.1.0"}
 
 TOOLS_CATALOG: list[dict[str, Any]] = [
     {
         "name": "get_branch_stock",
         "description": (
             "Read-only lookup of current Atlas Commerce inventory for a product SKU "
-            "scoped strictly to a single tenant_id (and optional branch_code)."
+            "scoped strictly to the server-authenticated tenant (and optional branch_code)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "tenant_id": {"type": "string", "description": "Tenant UUID or identifier."},
                 "sku": {"type": "string", "description": "Exact sellable variant SKU."},
                 "branch_code": {
                     "type": "string",
                     "description": "Optional branch code filter (e.g., BGD-01).",
                 },
             },
-            "required": ["tenant_id", "sku"],
+            "required": ["sku"],
             "additionalProperties": False,
         },
     },
@@ -50,12 +50,11 @@ TOOLS_CATALOG: list[dict[str, Any]] = [
         "name": "list_low_stock_alerts",
         "description": (
             "Read-only list of active Atlas Commerce variants where quantity_on_hand "
-            "is at or below reorder_threshold for a specific tenant_id."
+            "is at or below reorder_threshold for the server-authenticated tenant."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "tenant_id": {"type": "string", "description": "Tenant UUID or identifier."},
                 "branch_code": {
                     "type": "string",
                     "description": "Optional branch code filter.",
@@ -68,7 +67,7 @@ TOOLS_CATALOG: list[dict[str, Any]] = [
                     "description": "Maximum alert rows to return (1..100).",
                 },
             },
-            "required": ["tenant_id"],
+            "required": [],
             "additionalProperties": False,
         },
     },
@@ -290,8 +289,15 @@ def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
-def handle_jsonrpc_request(conn: sqlite3.Connection, message: dict[str, Any]) -> dict[str, Any] | None:
-    """Process a single MCP JSON-RPC 2.0 request and return the response dict (or None for notifications)."""
+def handle_jsonrpc_request(
+    conn: sqlite3.Connection,
+    message: dict[str, Any],
+    *,
+    bound_tenant_id: str,
+) -> dict[str, Any] | None:
+    """Process a single MCP JSON-RPC 2.0 request bound strictly to server-side `bound_tenant_id`."""
+    if not isinstance(bound_tenant_id, str) or not bound_tenant_id.strip():
+        raise ValueError("Server must be configured with a non-empty bound_tenant_id.")
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
         return _jsonrpc_error(None, -32600, "Invalid Request: expected JSON-RPC 2.0 object.")
 
@@ -323,22 +329,26 @@ def handle_jsonrpc_request(conn: sqlite3.Connection, message: dict[str, Any]) ->
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             return _jsonrpc_error(req_id, -32602, "Invalid params: arguments must be an object.")
+        if "tenant_id" in arguments:
+            return _jsonrpc_error(
+                req_id,
+                -32602,
+                "Forbidden parameter 'tenant_id': tenant scope is enforced strictly server-side.",
+            )
 
         try:
             if tool_name == "get_branch_stock":
-                tenant_id = _require_non_empty_str(arguments, "tenant_id")
                 sku = _require_non_empty_str(arguments, "sku")
                 raw_branch = arguments.get("branch_code")
                 branch_code = _require_non_empty_str(arguments, "branch_code") if raw_branch is not None else None
-                payload = get_branch_stock(conn, tenant_id=tenant_id, sku=sku, branch_code=branch_code)
+                payload = get_branch_stock(conn, tenant_id=bound_tenant_id, sku=sku, branch_code=branch_code)
             elif tool_name == "list_low_stock_alerts":
-                tenant_id = _require_non_empty_str(arguments, "tenant_id")
                 raw_branch = arguments.get("branch_code")
                 branch_code = _require_non_empty_str(arguments, "branch_code") if raw_branch is not None else None
                 raw_limit = arguments.get("limit", 20)
                 if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
                     raise ValueError("Parameter 'limit' must be an integer.")
-                payload = list_low_stock_alerts(conn, tenant_id=tenant_id, branch_code=branch_code, limit=raw_limit)
+                payload = list_low_stock_alerts(conn, tenant_id=bound_tenant_id, branch_code=branch_code, limit=raw_limit)
             else:
                 return _jsonrpc_error(req_id, -32601, f"Unknown tool: {tool_name}")
         except ValueError as exc:
@@ -356,8 +366,8 @@ def handle_jsonrpc_request(conn: sqlite3.Connection, message: dict[str, Any]) ->
     return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
 
 
-def serve_stdio(db_path: Path) -> int:
-    """Run line-delimited JSON-RPC 2.0 MCP loop on stdin/stdout."""
+def serve_stdio(db_path: Path, *, bound_tenant_id: str) -> int:
+    """Run line-delimited JSON-RPC 2.0 MCP loop on stdin/stdout bound to a single tenant."""
     conn = open_readonly_connection(db_path)
     try:
         for raw_line in sys.stdin:
@@ -369,7 +379,7 @@ def serve_stdio(db_path: Path) -> int:
             except json.JSONDecodeError as exc:
                 response = _jsonrpc_error(None, -32700, f"Parse error: {exc.msg}")
             else:
-                response = handle_jsonrpc_request(conn, request)
+                response = handle_jsonrpc_request(conn, request, bound_tenant_id=bound_tenant_id)
             if response is not None:
                 sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
@@ -387,6 +397,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to SQLite database file.",
     )
     parser.add_argument(
+        "--tenant-id",
+        type=str,
+        default=os.environ.get("ATLAS_TENANT_ID", "tenant-atlas"),
+        help="Server-bound tenant ID (never overrideable by LLM tool arguments).",
+    )
+    parser.add_argument(
         "--seed",
         action="store_true",
         help="Create and populate the demo database before exiting.",
@@ -395,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.seed:
         seed_demo_db(args.db)
         return 0
-    return serve_stdio(args.db)
+    return serve_stdio(args.db, bound_tenant_id=args.tenant_id)
 
 
 if __name__ == "__main__":

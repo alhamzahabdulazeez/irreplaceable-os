@@ -26,4 +26,8 @@ No preamble, no closing summary.
 <examples>
 [مثال أو أكثر يوضّح الأسلوب والمستوى المثاليين للمخرج]
 </examples>
+
+<success_criteria>
+[معايير النجاح القابلة للقياس: كيف نتحقق موضوعياً من قبول المخرج قبل اعتماده؟]
+</success_criteria>
 ```

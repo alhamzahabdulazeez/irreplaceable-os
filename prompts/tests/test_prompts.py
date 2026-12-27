@@ -7,9 +7,8 @@ import re
 from pathlib import Path
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent
-REPO_ROOT = PROMPTS_DIR.parent.parent
 SCHEMA_PATH = PROMPTS_DIR / "schemas" / "14-structured-json-extraction.schema.json"
-APPENDIX_A_AR_PATH = REPO_ROOT / "book-ar" / "appendix-a.md"
+PROMPTS_README_PATH = PROMPTS_DIR / "README.md"
 
 EXPECTED_ALL_TEMPLATES = [
     "01-general-hex-template.md",
@@ -126,11 +125,11 @@ def test_template_22_architecture_council_requires_four_handoff_files() -> None:
         assert required_token in template_22, f"Template #22 missing required element: {required_token}"
 
 
-def test_appendix_a_contains_all_22_templates() -> None:
-    """Arabic Appendix A must reference and include all 22 templates matching the companion repo."""
-    assert APPENDIX_A_AR_PATH.exists(), "Missing book-ar/appendix-a.md"
-    appendix_text = APPENDIX_A_AR_PATH.read_text(encoding="utf-8")
+def test_prompts_readme_indexes_all_22_templates() -> None:
+    """prompts/README.md must list all 22 standalone companion templates (zero parent-monorepo dependency)."""
+    assert PROMPTS_README_PATH.exists(), "Missing prompts/README.md"
+    readme_text = PROMPTS_README_PATH.read_text(encoding="utf-8")
     for filename in EXPECTED_ALL_TEMPLATES:
-        assert f"irreplaceable-os/prompts/{filename}" in appendix_text, (
-            f"Appendix A missing companion repo link for {filename}"
+        assert filename in readme_text, (
+            f"prompts/README.md missing index entry for {filename}"
         )

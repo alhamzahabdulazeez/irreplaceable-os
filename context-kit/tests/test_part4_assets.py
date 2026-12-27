@@ -9,9 +9,8 @@ from pathlib import Path
 import pytest
 
 KIT_DIR = Path(__file__).resolve().parent.parent
-REPO_ROOT = KIT_DIR.parent.parent
-ATLAS_SCHEMA_PATH = REPO_ROOT / "docs" / "atlas_schema.md"
 DOCS_DIR = KIT_DIR / "docs"
+ATLAS_SCHEMA_PATH = DOCS_DIR / "atlas_schema.md"
 
 BANNED_PATTERNS = [
     r"\[إضافة جديدة\]",
@@ -50,23 +49,41 @@ class InvoiceLine:
 def calculate_invoice_total_minor(
     lines: list[InvoiceLine],
     discount_minor: int = 0,
+    discount_bps: int = 0,
     tax_bps: int = 0,
 ) -> dict[str, int]:
-    """Reference implementation from Chapter 13: strict integer minor-unit invoice totals."""
+    """Reference implementation from Chapter 13: strict integer minor-unit invoice totals.
+
+    Uses explicit half-up integer rounding `(x + 5_000) // 10_000` for basis-point rates
+    (both percentage discount and tax) to avoid systematic floor-truncation under-collection.
+    """
     if not lines:
         raise ValueError("Invoice must contain at least one line item.")
-    if discount_minor < 0 or tax_bps < 0:
-        raise ValueError("Discount and tax basis points must be non-negative.")
+    for name, val in (("discount_minor", discount_minor), ("discount_bps", discount_bps), ("tax_bps", tax_bps)):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise TypeError(f"{name} must be an integer, got {type(val).__name__}")
+    if discount_minor < 0 or not (0 <= discount_bps <= 10_000) or not (0 <= tax_bps <= 10_000):
+        raise ValueError("Discount must be non-negative and basis points must be in 0..10_000.")
 
     subtotal = 0
     for line in lines:
+        if line is None:
+            raise TypeError("InvoiceLine entry must not be None.")
+        if (
+            isinstance(line.quantity, bool)
+            or not isinstance(line.quantity, int)
+            or isinstance(line.unit_price_minor, bool)
+            or not isinstance(line.unit_price_minor, int)
+        ):
+            raise TypeError("Quantity and unit_price_minor must be strict integers (no floats, None, or bool).")
         if line.quantity <= 0 or line.unit_price_minor < 0:
             raise ValueError("Quantity must be positive and price non-negative.")
         subtotal += line.quantity * line.unit_price_minor
 
-    applied_discount = min(discount_minor, subtotal)
+    pct_discount = (subtotal * discount_bps + 5_000) // 10_000
+    applied_discount = min(discount_minor + pct_discount, subtotal)
     taxable = subtotal - applied_discount
-    tax = (taxable * tax_bps) // 10_000
+    tax = (taxable * tax_bps + 5_000) // 10_000
     total = taxable + tax
     return {
         "subtotal_minor": subtotal,
@@ -158,6 +175,24 @@ def test_locked_tdd_invoice_pricing_normal_and_boundary_cases() -> None:
     assert clamped["discount_minor"] == 12_000
     assert clamped["total_minor"] == 0
 
+    # Half-up tax rounding and percentage discount (`discount_bps`)
+    pct = calculate_invoice_total_minor(
+        lines=[InvoiceLine(quantity=1, unit_price_minor=1_001)],
+        discount_bps=0,
+        tax_bps=875,  # 8.75% of 1001 = 87.5875 -> rounds half-up to 88
+    )
+    assert pct["tax_minor"] == 88
+    assert pct["total_minor"] == 1_089
+
+    with_pct_discount = calculate_invoice_total_minor(
+        lines=[InvoiceLine(quantity=1, unit_price_minor=10_000)],
+        discount_bps=1_500,  # 15%
+        tax_bps=500,         # 5% on 8,500 = 425
+    )
+    assert with_pct_discount["discount_minor"] == 1_500
+    assert with_pct_discount["tax_minor"] == 425
+    assert with_pct_discount["total_minor"] == 8_925
+
     with pytest.raises(ValueError):
         calculate_invoice_total_minor(lines=[])
 
@@ -166,6 +201,19 @@ def test_locked_tdd_invoice_pricing_normal_and_boundary_cases() -> None:
 
     with pytest.raises(ValueError):
         calculate_invoice_total_minor(lines=[InvoiceLine(quantity=1, unit_price_minor=1_000)], discount_minor=-50)
+
+    with pytest.raises(ValueError):
+        calculate_invoice_total_minor(lines=[InvoiceLine(quantity=1, unit_price_minor=1_000)], tax_bps=15_000)
+
+    with pytest.raises(TypeError):
+        calculate_invoice_total_minor(lines=[InvoiceLine(quantity=1, unit_price_minor=1_000)], tax_bps=True)  # type: ignore[arg-type]
+
+    # Reject fractional quantities and None line values cleanly (no crash or float drift)
+    with pytest.raises(TypeError):
+        calculate_invoice_total_minor(lines=[InvoiceLine(quantity=1.5, unit_price_minor=1_000)])  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError):
+        calculate_invoice_total_minor(lines=[InvoiceLine(quantity=None, unit_price_minor=1_000)])  # type: ignore[arg-type]
 
 
 def test_anti_cheating_guard_forbids_skipped_tests_in_context_kit() -> None:

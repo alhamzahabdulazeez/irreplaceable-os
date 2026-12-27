@@ -13,9 +13,9 @@ import pytest
 import yaml
 
 MCP_DIR = Path(__file__).resolve().parent.parent
-REPO_ROOT = MCP_DIR.parent.parent
+KIT_ROOT = MCP_DIR.parent
 SERVER_SCRIPT = MCP_DIR / "atlas_mcp.py"
-AUDIT_SKILL_PATH = REPO_ROOT / "irreplaceable-os" / "context-kit" / ".agents" / "skills" / "audit" / "SKILL.md"
+AUDIT_SKILL_PATH = KIT_ROOT / "context-kit" / ".agents" / "skills" / "audit" / "SKILL.md"
 
 sys.path.insert(0, str(MCP_DIR))
 import atlas_mcp  # noqa: E402
@@ -112,21 +112,28 @@ def test_connection_enforces_strict_readonly_mode(seeded_db: Path) -> None:
 
 
 def test_jsonrpc_protocol_and_error_handling(seeded_db: Path) -> None:
-    """JSON-RPC 2.0 handler must support initialize, tools/list, tools/call, and reject invalid calls."""
+    """JSON-RPC 2.0 handler must enforce server-bound tenant_id and reject LLM tenant overrides."""
     conn = atlas_mcp.open_readonly_connection(seeded_db)
     try:
-        init_res = atlas_mcp.handle_jsonrpc_request(conn, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        init_res = atlas_mcp.handle_jsonrpc_request(
+            conn, {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, bound_tenant_id="tenant-atlas"
+        )
         assert init_res is not None
-        assert init_res["result"]["serverInfo"]["name"] == "atlas-commerce-inventory-mcp"
+        assert init_res["result"]["serverInfo"]["name"] == "atlas-inventory-ro"
+        assert init_res["result"]["protocolVersion"] == "2025-06-18"
 
         assert atlas_mcp.handle_jsonrpc_request(
-            conn, {"jsonrpc": "2.0", "method": "notifications/initialized"}
+            conn, {"jsonrpc": "2.0", "method": "notifications/initialized"}, bound_tenant_id="tenant-atlas"
         ) is None
 
-        list_res = atlas_mcp.handle_jsonrpc_request(conn, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        list_res = atlas_mcp.handle_jsonrpc_request(
+            conn, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, bound_tenant_id="tenant-atlas"
+        )
         assert list_res is not None
         tool_names = [tool["name"] for tool in list_res["result"]["tools"]]
         assert tool_names == ["get_branch_stock", "list_low_stock_alerts"]
+        for tool in list_res["result"]["tools"]:
+            assert "tenant_id" not in tool["inputSchema"]["properties"]
 
         call_res = atlas_mcp.handle_jsonrpc_request(
             conn,
@@ -136,26 +143,32 @@ def test_jsonrpc_protocol_and_error_handling(seeded_db: Path) -> None:
                 "method": "tools/call",
                 "params": {
                     "name": "get_branch_stock",
-                    "arguments": {"tenant_id": "tenant-atlas", "sku": "ATL-SHOE-42-BLK"},
+                    "arguments": {"sku": "ATL-SHOE-42-BLK"},
                 },
             },
+            bound_tenant_id="tenant-atlas",
         )
         assert call_res is not None
         payload = json.loads(call_res["result"]["content"][0]["text"])
         assert payload["found"] is True
         assert payload["total_quantity"] == 2
 
-        missing_tenant = atlas_mcp.handle_jsonrpc_request(
+        # Cross-tenant IDOR attempt via LLM-supplied tenant_id MUST be rejected
+        injected_tenant = atlas_mcp.handle_jsonrpc_request(
             conn,
             {
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
-                "params": {"name": "get_branch_stock", "arguments": {"sku": "ATL-SHOE-42-BLK"}},
+                "params": {
+                    "name": "get_branch_stock",
+                    "arguments": {"tenant_id": "tenant-rival", "sku": "RVL-WATCH-01"},
+                },
             },
+            bound_tenant_id="tenant-atlas",
         )
-        assert missing_tenant is not None
-        assert missing_tenant["error"]["code"] == -32602
+        assert injected_tenant is not None
+        assert injected_tenant["error"]["code"] == -32602
 
         unknown_tool = atlas_mcp.handle_jsonrpc_request(
             conn,
@@ -165,6 +178,7 @@ def test_jsonrpc_protocol_and_error_handling(seeded_db: Path) -> None:
                 "method": "tools/call",
                 "params": {"name": "delete_all_stock", "arguments": {}},
             },
+            bound_tenant_id="tenant-atlas",
         )
         assert unknown_tool is not None
         assert unknown_tool["error"]["code"] == -32601
@@ -173,7 +187,7 @@ def test_jsonrpc_protocol_and_error_handling(seeded_db: Path) -> None:
 
 
 def test_stdio_subprocess_roundtrip(seeded_db: Path) -> None:
-    """Running atlas_mcp.py over real stdin/stdout must complete an MCP session cleanly."""
+    """Running atlas_mcp.py over real stdin/stdout must complete an MCP session bound to --tenant-id."""
     messages = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -184,13 +198,13 @@ def test_stdio_subprocess_roundtrip(seeded_db: Path) -> None:
             "method": "tools/call",
             "params": {
                 "name": "list_low_stock_alerts",
-                "arguments": {"tenant_id": "tenant-atlas", "branch_code": "BGD-01"},
+                "arguments": {"branch_code": "BGD-01"},
             },
         },
     ]
     stdin_payload = "\n".join(json.dumps(m) for m in messages) + "\n"
     proc = subprocess.run(
-        [sys.executable, str(SERVER_SCRIPT), "--db", str(seeded_db)],
+        [sys.executable, str(SERVER_SCRIPT), "--db", str(seeded_db), "--tenant-id", "tenant-atlas"],
         input=stdin_payload,
         text=True,
         capture_output=True,

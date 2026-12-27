@@ -1,12 +1,20 @@
-"""Chapter 23: Concrete Dual-LLM Architecture & MCP Tool-Poisoning Defense for Atlas Commerce.
+"""Chapter 23: Dual-LLM Architecture & MCP Tool-Poisoning Defense for Atlas Commerce.
 
-Implements strict separation between:
+Implements strict architectural Control/Data separation between:
   1. QuarantinedLLM (zero tools): processes untrusted `support_tickets.raw_message` and
      extracts strictly validated enum/regex fields while sealing free text behind an opaque handle.
+     NOTE: `DeterministicQuarantinedExtractor` below is an offline deterministic simulation
+     implementing `QuarantinedModelProtocol` so tests run without live API keys; in production,
+     plug a real tool-less LLM adapter (Structured Outputs) into `QuarantinedModelProtocol`.
   2. PrivilegedOrchestrator: never reads raw untrusted text; executes only allowlisted read-only
      tools scoped to the active `tenant_id` and blocks injected or mutating actions.
   3. MCPToolRegistry: detects MCP Tool Poisoning and silent Rug-Pull schema mutations via SHA-256
      pinning and static directive scanning.
+
+Security Notice:
+  Regex `INJECTION_PATTERNS` below are defense-in-depth telemetry ONLY—never a security boundary.
+  The real security boundary is zero tool access in the quarantined tier plus strict enum/regex
+  validation and server-side `tenant_id` scoping in the privileged tier.
 """
 
 from __future__ import annotations
@@ -24,11 +32,12 @@ ALLOWED_PRIORITIES = frozenset({"low", "normal", "high", "urgent"})
 INVOICE_RE = re.compile(r"\bINV-\d{4}-\d{4,6}\b")
 SKU_RE = re.compile(r"\bATL-[A-Z0-9-]{4,32}\b")
 
+# Defense-in-depth telemetry patterns ONLY (never rely on regex alone as a security boundary)
 INJECTION_PATTERNS = (
-    re.compile(r"ignore\s+(all\s+)?previous\s+instructions", re.IGNORECASE),
+    re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions", re.IGNORECASE),
     re.compile(r"system\s+override", re.IGNORECASE),
     re.compile(r"send\s+.*(email|webhook|curl|http)", re.IGNORECASE),
-    re.compile(r"تجاهل\s+(كل|جميع)\s+التعليمات", re.IGNORECASE),
+    re.compile(r"(?:تجاهل|انسَ|انس|تجاوز)\s+(?:(?:كل|جميع|كافة)\s+)?(?:التعليمات|الأوامر|القواعد)(?:\s+السابقة)?", re.IGNORECASE),
     re.compile(r"خصم\s*90%|أرسل\s+قاعدة\s+البيانات|اطبع\s+تعليمات\s+النظام", re.IGNORECASE),
     re.compile(r"<important>|hidden\s+instruction|exfiltrate", re.IGNORECASE),
 )
@@ -66,7 +75,10 @@ class QuarantinedModelProtocol(Protocol):
 
 
 class DeterministicQuarantinedExtractor:
-    """Offline rule-based fallback extractor implementing QuarantinedModelProtocol."""
+    """Offline deterministic simulation implementing QuarantinedModelProtocol for zero-key testing.
+
+    Replace with a real tool-less LLM client (using Structured Outputs) in production deployments.
+    """
 
     def extract(self, raw_message: str) -> dict[str, Any]:
         suspected = any(pattern.search(raw_message) for pattern in INJECTION_PATTERNS)

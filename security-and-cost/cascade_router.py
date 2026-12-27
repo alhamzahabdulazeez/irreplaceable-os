@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
 
 
@@ -111,13 +112,42 @@ def build_cache_friendly_messages(
 
 @dataclass
 class FinancialGuardrails:
-    """Mandatory multi-layer financial caps preventing runaway API invoices."""
+    """Mandatory multi-layer financial caps with automatic UTC daily/monthly quota rollover."""
 
     monthly_budget_usd: float = 500.0
     daily_user_token_limit: int = 50_000
     max_agent_steps: int = 12
-    monthly_spend_usd: float = 0.0
-    user_daily_tokens: dict[str, int] = field(default_factory=dict)
+    clock: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc), repr=False)
+    monthly_spend_by_period: dict[str, float] = field(default_factory=dict)
+    user_daily_tokens: dict[tuple[str, str], int] = field(default_factory=dict)
+
+    def _today_key(self) -> str:
+        return self.clock().astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+    def _month_key(self) -> str:
+        return self.clock().astimezone(timezone.utc).strftime("%Y-%m")
+
+    @property
+    def monthly_spend_usd(self) -> float:
+        return self.monthly_spend_by_period.get(self._month_key(), 0.0)
+
+    def current_user_daily_tokens(self, user_id: str) -> int:
+        return self.user_daily_tokens.get((self._today_key(), user_id), 0)
+
+    def pre_check(self, *, user_id: str, step_number: int = 1) -> None:
+        """Enforce step limit, UTC daily quota, and UTC monthly budget BEFORE calling an API."""
+        if step_number > self.max_agent_steps:
+            raise BudgetExceededError(
+                f"Agent step {step_number} exceeds max_agent_steps ({self.max_agent_steps})."
+            )
+        if self.current_user_daily_tokens(user_id) >= self.daily_user_token_limit:
+            raise BudgetExceededError(
+                f"User '{user_id}' already reached daily token quota ({self.daily_user_token_limit})."
+            )
+        if self.monthly_spend_usd >= self.monthly_budget_usd:
+            raise BudgetExceededError(
+                f"Monthly budget cap (${self.monthly_budget_usd:.2f}) already reached."
+            )
 
     def check_and_record(
         self,
@@ -132,24 +162,32 @@ class FinancialGuardrails:
                 f"Agent step {step_number} exceeds max_agent_steps ({self.max_agent_steps})."
             )
 
-        current_user_tokens = self.user_daily_tokens.get(user_id, 0)
+        day_key = self._today_key()
+        month_key = self._month_key()
+        current_user_tokens = self.user_daily_tokens.get((day_key, user_id), 0)
         if current_user_tokens + estimated_tokens > self.daily_user_token_limit:
             raise BudgetExceededError(
                 f"User '{user_id}' exceeded daily token quota ({self.daily_user_token_limit})."
             )
 
-        if self.monthly_spend_usd + request_cost_usd > self.monthly_budget_usd:
+        current_month_spend = self.monthly_spend_by_period.get(month_key, 0.0)
+        if current_month_spend + request_cost_usd > self.monthly_budget_usd:
             raise BudgetExceededError(
                 f"Monthly budget cap (${self.monthly_budget_usd:.2f}) would be exceeded."
             )
 
-        self.user_daily_tokens[user_id] = current_user_tokens + estimated_tokens
-        self.monthly_spend_usd = round(self.monthly_spend_usd + request_cost_usd, 8)
+        self.user_daily_tokens[(day_key, user_id)] = current_user_tokens + estimated_tokens
+        self.monthly_spend_by_period[month_key] = round(current_month_spend + request_cost_usd, 8)
 
 
 @dataclass(frozen=True)
 class ModelResponse:
-    """Response emitted by a cheap or strong tier model."""
+    """Normalized adapter response emitted by a cheap or strong tier model.
+
+    Note: Commercial LLM APIs do not return a native calibrated `confidence` scalar; production
+    adapters derive `confidence` from mean token logprobs, structured schema/citation checks, or a
+    lightweight calibrated verifier before handing `ModelResponse` to `CascadeRouter`.
+    """
 
     text: str
     confidence: float
@@ -157,6 +195,8 @@ class ModelResponse:
     cached_input_tokens: int
     output_tokens: int
     ttft_ms: int
+    reasoning_tokens: int = 0
+    total_latency_ms: int | None = None
 
 
 class TierModelProtocol(Protocol):
@@ -214,17 +254,20 @@ class CascadeRouter:
         self.total_spend_usd = 0.0
 
     def route(self, *, user_id: str, prompt: str, step_number: int = 1) -> CascadeDecision:
+        self.guardrails.pre_check(user_id=user_id, step_number=step_number)
         cheap_resp = self.cheap_model.generate(prompt)
         cheap_cost = calculate_request_cost(
             pricing=self.cheap_pricing,
             uncached_input_tokens=cheap_resp.uncached_input_tokens,
             cached_input_tokens=cheap_resp.cached_input_tokens,
             output_tokens=cheap_resp.output_tokens,
+            reasoning_tokens=cheap_resp.reasoning_tokens,
         )
         cheap_tokens = (
             cheap_resp.uncached_input_tokens
             + cheap_resp.cached_input_tokens
             + cheap_resp.output_tokens
+            + cheap_resp.reasoning_tokens
         )
         self.guardrails.check_and_record(
             user_id=user_id,
@@ -247,17 +290,20 @@ class CascadeRouter:
             )
 
         reason = "invalid_schema" if not valid_schema else "low_confidence"
+        self.guardrails.pre_check(user_id=user_id, step_number=step_number)
         strong_resp = self.strong_model.generate(prompt)
         strong_cost = calculate_request_cost(
             pricing=self.strong_pricing,
             uncached_input_tokens=strong_resp.uncached_input_tokens,
             cached_input_tokens=strong_resp.cached_input_tokens,
             output_tokens=strong_resp.output_tokens,
+            reasoning_tokens=strong_resp.reasoning_tokens,
         )
         strong_tokens = (
             strong_resp.uncached_input_tokens
             + strong_resp.cached_input_tokens
             + strong_resp.output_tokens
+            + strong_resp.reasoning_tokens
         )
         self.guardrails.check_and_record(
             user_id=user_id,
@@ -267,6 +313,8 @@ class CascadeRouter:
         )
 
         combined_cost = round(cheap_cost + strong_cost, 8)
+        cheap_wait_ms = cheap_resp.total_latency_ms if cheap_resp.total_latency_ms is not None else cheap_resp.ttft_ms
+        escalated_ttft_ms = cheap_wait_ms + strong_resp.ttft_ms
         self.escalated_count += 1
         self.total_spend_usd = round(self.total_spend_usd + combined_cost, 8)
         return CascadeDecision(
@@ -275,5 +323,5 @@ class CascadeRouter:
             escalated=True,
             escalation_reason=reason,
             total_cost_usd=combined_cost,
-            ttft_ms=strong_resp.ttft_ms,
+            ttft_ms=escalated_ttft_ms,
         )

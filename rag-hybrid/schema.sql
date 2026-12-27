@@ -27,14 +27,18 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_tsv
     ON knowledge_chunks USING GIN (tsv_arabic);
 
 CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_embedding_hnsw
-    ON knowledge_chunks USING hnsw (embedding vector_cosine_ops);
+    ON knowledge_chunks USING hnsw (embedding vector_cosine_ops)
+    WHERE deleted_at IS NULL AND embedding IS NOT NULL;
 
--- Parameterized Hybrid Search Query (BM25/Full-Text + pgvector + Reciprocal Rank Fusion)
+-- Parameterized Hybrid Search Query (PostgreSQL FTS tsvector + pgvector + Reciprocal Rank Fusion)
+-- Note: Native PostgreSQL `ts_rank_cd` is cover-density FTS (for true BM25 in Postgres, install `pg_search` / `VectorChord-BM25`).
+-- Run `SET LOCAL hnsw.iterative_scan = strict_order;` (pgvector 0.8+) inside the transaction to prevent multi-tenant post-filter recall starvation.
 -- $1 = tenant_id (UUID)
--- $2 = normalized query text produced by normalize_arabic(user_query)
+-- $2 = OR-joined normalized tokens from Python (e.g. 'ارجاع | حذاء | atl-shoe-42-blk' after stopword removal)
 -- $3 = query embedding vector (VECTOR(1536))
 -- $4 = top_k (e.g., 20 candidates sent to Reranker)
 /*
+SET LOCAL hnsw.iterative_scan = strict_order;
 WITH semantic AS (
     SELECT id,
            ROW_NUMBER() OVER (ORDER BY embedding <=> $3::vector) AS rank
@@ -48,13 +52,13 @@ WITH semantic AS (
 lexical AS (
     SELECT id,
            ROW_NUMBER() OVER (
-               ORDER BY ts_rank_cd(tsv_arabic, plainto_tsquery('simple', $2)) DESC
+               ORDER BY ts_rank_cd(tsv_arabic, to_tsquery('simple', $2)) DESC
            ) AS rank
     FROM knowledge_chunks
     WHERE tenant_id = $1
       AND deleted_at IS NULL
-      AND tsv_arabic @@ plainto_tsquery('simple', $2)
-    ORDER BY ts_rank_cd(tsv_arabic, plainto_tsquery('simple', $2)) DESC
+      AND tsv_arabic @@ to_tsquery('simple', $2)
+    ORDER BY ts_rank_cd(tsv_arabic, to_tsquery('simple', $2)) DESC
     LIMIT 50
 ),
 fused AS (

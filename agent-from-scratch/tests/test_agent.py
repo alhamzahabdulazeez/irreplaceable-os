@@ -101,6 +101,11 @@ def test_shell_injection_and_disallowed_commands_blocked(workspace: Path) -> Non
         "ls /etc/passwd",
         "pytest /tmp/evil_test.py",
         "git diff --no-index /etc/passwd pricing.py",
+        "git diff --output=/tmp/pwn",
+        "git diff --output=../pwn",
+        "git diff --ext-diff",
+        "git branch -D main",
+        "pytest --basetemp=../outside",
         "pytest \"unclosed quote",
     ]
 
@@ -109,6 +114,43 @@ def test_shell_injection_and_disallowed_commands_blocked(workspace: Path) -> Non
             toolbox.validate_command(cmd)
         out = toolbox.execute("run_command", {"cmd": cmd})
         assert out.startswith("ERROR:"), f"Expected ERROR for {cmd!r}, got: {out!r}"
+
+
+def test_subprocess_strips_secrets_and_read_file_handles_binary(
+    monkeypatch: pytest.MonkeyPatch, workspace: Path
+) -> None:
+    """Subprocesses must not inherit API keys, and reading binary files must never crash the agent."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-super-secret-value")
+    toolbox = agent.HardenedToolbox(workspace)
+    env = toolbox._safe_subprocess_env()
+    assert "ANTHROPIC_API_KEY" not in env
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+
+    binary_file = workspace / "logo.bin"
+    binary_file.write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe\x00\x01")
+    out = toolbox.execute("read_file", {"file_path": "logo.bin"})
+    assert not out.startswith("ERROR:")
+    assert "PNG" in out
+
+
+def test_secret_files_inside_workspace_are_blocked(workspace: Path) -> None:
+    """Toolbox must refuse reading or editing .env, private keys, and credential files inside workspace."""
+    (workspace / ".env").write_text("DATABASE_URL=postgres://prod:secret@db/atlas", encoding="utf-8")
+    (workspace / ".env.production").write_text("STRIPE_KEY=sk_live_secret", encoding="utf-8")
+    keys_dir = workspace / "keys"
+    keys_dir.mkdir()
+    (keys_dir / "server.pem").write_text("-----BEGIN PRIVATE KEY-----", encoding="utf-8")
+    (workspace / "credentials.json").write_text('{"secret": "top"}', encoding="utf-8")
+
+    toolbox = agent.HardenedToolbox(workspace)
+    for secret_path in [".env", ".env.production", "keys/server.pem", "credentials.json"]:
+        with pytest.raises(agent.SecurityPolicyError):
+            toolbox.resolve_safe_path(secret_path)
+        read_out = toolbox.execute("read_file", {"file_path": secret_path})
+        assert read_out.startswith("ERROR:")
+        assert "secret" not in read_out.lower() or "blocked" in read_out.lower()
+        assert "sk_live_secret" not in read_out
+        assert "PRIVATE KEY" not in read_out
 
 
 def test_safe_allowlisted_commands_execute_without_shell(workspace: Path) -> None:

@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
+
+# 1-to-1 digit translation preserves exact string offsets so Arabic-Indic/Persian digits mask cleanly
+ARABIC_DIGITS_TO_ASCII = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 SECRET_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b|Bearer\s+[A-Za-z0-9._-]{16,}"
@@ -16,7 +20,11 @@ SECRET_RE = re.compile(
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 IBAN_RE = re.compile(r"\b(?:IQ|SA|AE|JO|KW|QA|BH|OM|EG|GB|DE)[0-9]{2}[A-Z0-9]{11,26}\b")
 PHONE_E164_RE = re.compile(
-    r"(?<!\w)(?:\+(?:964|966|971|965|974|962|20|1|44)[-\s]?\d(?:[-\s]?\d){7,12}|\b07[3-9]\d{8}\b|\b05\d{8}\b)"
+    r"(?<!\w)(?:"
+    r"(?:\+|00)(?:964|966|971|965|974|962|20|1|44)[-\s]?\d(?:[-\s]?\d){7,12}"
+    r"|07[3-9]\d(?:[-\s]?\d){7}"
+    r"|05\d(?:[-\s]?\d){7}"
+    r")(?!\d)"
 )
 CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 
@@ -72,19 +80,37 @@ class PIIRedactor:
             value_to_token[raw_value] = placeholder
             return placeholder
 
+        def _sub_normalized(
+            current: str,
+            pattern: re.Pattern[str],
+            kind: str,
+            predicate: Any = None,
+        ) -> str:
+            """Match against 1-to-1 ASCII-digit shadow text while preserving exact original values."""
+            shadow = current.translate(ARABIC_DIGITS_TO_ASCII)
+            parts: list[str] = []
+            last_end = 0
+            for match in pattern.finditer(shadow):
+                raw_slice = current[match.start() : match.end()]
+                norm_slice = match.group(0)
+                if predicate is not None and not predicate(norm_slice):
+                    continue
+                parts.append(current[last_end : match.start()])
+                parts.append(replace_with_token(kind, raw_slice.strip()))
+                last_end = match.end()
+            parts.append(current[last_end:])
+            return "".join(parts)
+
         masked = SECRET_RE.sub(lambda m: replace_with_token("SECRET", m.group(0)), text)
         masked = EMAIL_RE.sub(lambda m: replace_with_token("EMAIL", m.group(0)), masked)
-        masked = IBAN_RE.sub(lambda m: replace_with_token("IBAN", m.group(0)), masked)
-
-        def _mask_card(match: re.Match[str]) -> str:
-            candidate = match.group(0).strip()
-            digits_only = re.sub(r"[^0-9]", "", candidate)
-            if _passes_luhn(digits_only):
-                return replace_with_token("CARD", candidate)
-            return match.group(0)
-
-        masked = CARD_CANDIDATE_RE.sub(_mask_card, masked)
-        masked = PHONE_E164_RE.sub(lambda m: replace_with_token("PHONE", m.group(0)), masked)
+        masked = _sub_normalized(masked, IBAN_RE, "IBAN")
+        masked = _sub_normalized(
+            masked,
+            CARD_CANDIDATE_RE,
+            "CARD",
+            predicate=lambda s: _passes_luhn(re.sub(r"[^0-9]", "", s)),
+        )
+        masked = _sub_normalized(masked, PHONE_E164_RE, "PHONE")
 
         return RedactionResult(
             redacted_text=masked,
@@ -104,14 +130,15 @@ class PIIRedactor:
 
     def contains_unredacted_pii(self, text: str) -> bool:
         """Fast check verifying zero raw PII remains before an outbound LLM call."""
+        shadow = text.translate(ARABIC_DIGITS_TO_ASCII)
         if (
             SECRET_RE.search(text)
             or EMAIL_RE.search(text)
-            or IBAN_RE.search(text)
-            or PHONE_E164_RE.search(text)
+            or IBAN_RE.search(shadow)
+            or PHONE_E164_RE.search(shadow)
         ):
             return True
-        for m in CARD_CANDIDATE_RE.finditer(text):
+        for m in CARD_CANDIDATE_RE.finditer(shadow):
             digits = re.sub(r"[^0-9]", "", m.group(0))
             if _passes_luhn(digits):
                 return True

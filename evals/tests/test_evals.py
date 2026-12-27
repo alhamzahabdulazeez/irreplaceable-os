@@ -9,14 +9,20 @@ from pathlib import Path
 EVALS_DIR = Path(__file__).resolve().parent.parent
 
 
-def evaluate_gate(successes: int, failures: int, baseline: float = 0.97) -> tuple[bool, float, float]:
-    """Mirror the CI regression gate threshold (>= 95% pass rate and <= 2% drop)."""
-    total = successes + failures
+def evaluate_gate(
+    successes: int,
+    failures: int,
+    errors: int = 0,
+    baseline: float = 0.97,
+) -> tuple[bool, float, float]:
+    """Mirror the CI regression gate threshold (0 errors, >= 95% pass rate, <= 2% drop)."""
+    eps = 1e-9
+    total = successes + failures + errors
     if total == 0:
         return False, 0.0, baseline
     pass_rate = successes / total
     drop = baseline - pass_rate
-    passed = pass_rate >= 0.95 and drop <= 0.02
+    passed = errors == 0 and (pass_rate + eps) >= 0.95 and drop <= (0.02 + eps)
     return passed, pass_rate, drop
 
 
@@ -75,9 +81,10 @@ def test_ci_workflow_mirrors_eval_gate_and_enforces_regression_threshold() -> No
     gh_gate = (EVALS_DIR / ".github" / "workflows" / "eval-gate.yml").read_text(encoding="utf-8")
 
     assert root_gate == gh_gate
-    assert "promptfoo@0.114.0" in root_gate
+    assert "promptfoo@0.118.0" in root_gate
     assert "MIN_PASS_RATE = 0.95" in root_gate
     assert "MAX_REGRESSION_DROP = 0.02" in root_gate
+    assert 'stats.get("errors", 0)' in root_gate
 
 
 def test_regression_gate_accepts_healthy_run_and_blocks_drop() -> None:
@@ -85,6 +92,15 @@ def test_regression_gate_accepts_healthy_run_and_blocks_drop() -> None:
     assert ok_pass is True
     assert rate_ok == 0.96
     assert round(drop_ok, 4) == 0.01
+
+    # Boundary 95% exact pass rate must NOT fail due to IEEE-754 float precision (0.97 - 0.95 = 0.020000000000000018)
+    ok_boundary, rate_b, _ = evaluate_gate(successes=95, failures=5, baseline=0.97)
+    assert ok_boundary is True
+    assert rate_b == 0.95
+
+    # API errors must ALWAYS fail the gate even when successes/total would otherwise look high
+    ok_err, _, _ = evaluate_gate(successes=19, failures=0, errors=1, baseline=0.97)
+    assert ok_err is False
 
     # Drops 3 points below baseline (0.94 < 0.95 and drop 0.03 > 0.02) -> MUST FAIL
     ok_fail, rate_fail, drop_fail = evaluate_gate(successes=94, failures=6, baseline=0.97)

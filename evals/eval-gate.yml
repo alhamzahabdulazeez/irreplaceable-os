@@ -40,9 +40,9 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           MODEL_GATEWAY_URL: ${{ vars.MODEL_GATEWAY_URL }}
-        run: npx --yes promptfoo@0.114.0 eval -c promptfooconfig.yaml --output eval-results.json
+        run: npx --yes promptfoo@0.118.0 eval -c promptfooconfig.yaml --output eval-results.json
 
-      - name: Enforce >= 95% Pass Rate & <= 2% Max Regression Gate
+      - name: Enforce >= 95% Pass Rate, 0 Errors & <= 2% Max Regression Gate
         working-directory: irreplaceable-os/evals
         run: |
           python - <<'PY'
@@ -51,18 +51,20 @@ jobs:
           MIN_PASS_RATE = 0.95
           BASELINE_PASS_RATE = 0.97
           MAX_REGRESSION_DROP = 0.02
+          EPS = 1e-9
 
           with open("eval-results.json", "r", encoding="utf-8") as fh:
               report = json.load(fh)
 
           stats = report["results"]["stats"]
-          total = stats["successes"] + stats["failures"]
+          errors = stats.get("errors", 0)
+          total = stats["successes"] + stats["failures"] + errors
           pass_rate = stats["successes"] / total if total else 0.0
           drop = BASELINE_PASS_RATE - pass_rate
 
-          print(f"Eval pass rate: {pass_rate:.2%} ({stats['successes']}/{total}), baseline drop: {drop:.2%}")
-          if pass_rate < MIN_PASS_RATE or drop > MAX_REGRESSION_DROP:
-              print("GATE FAILED: Quality threshold or regression budget violated.")
+          print(f"Eval pass rate: {pass_rate:.2%} ({stats['successes']}/{total}, errors={errors}), baseline drop: {drop:.2%}")
+          if errors > 0 or pass_rate + EPS < MIN_PASS_RATE or drop > MAX_REGRESSION_DROP + EPS:
+              print("GATE FAILED: API error, quality threshold, or regression budget violated.")
               sys.exit(1)
           print("GATE PASSED: Safe to merge.")
           PY

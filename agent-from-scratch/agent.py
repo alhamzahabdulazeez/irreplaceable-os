@@ -3,12 +3,21 @@
 Security & Reliability Guarantees:
   1. Zero `shell=True`: parses commands with `shlex.split`, rejects shell metacharacters,
      and enforces an explicit command + subcommand allowlist.
-  2. Strict Workspace Jail: resolves symlinks via `Path.resolve()` and validates
-     `Path.is_relative_to(workspace_root)` to prevent path-traversal and prefix-collision attacks.
+  2. Strict Workspace Jail & Secret-File Guard: resolves symlinks via `Path.resolve()`,
+     validates `Path.is_relative_to(workspace_root)`, and blocks reading/editing secret files
+     (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa`, `credentials.json`, `.git/config`).
   3. Bounded Execution: enforces `MAX_STEPS`, command `timeout`, and `MAX_OUTPUT_CHARS`
      truncation to protect context windows and prevent runaway token loops.
   4. Durable Checkpointing & Human-in-the-Loop (HITL): persists full agent run state to disk
      and pauses with `status="waiting_approval"` before executing mutating tools (`edit_file`).
+
+Threat Model & OS Isolation Boundary:
+  Running `pytest` on a repository executes arbitrary Python inside the workspace (including
+  any test file edited after HITL approval). Therefore, Python-level allowlists are defense-in-depth
+  ONLY—OS/container isolation (non-root Docker container with `--network=none --read-only
+  --cap-drop=ALL`) is the true security boundary. Because `--network=none` blocks outbound internet
+  access, run the orchestrator/LLM API client on the host (or a separate proxy) and execute only
+  sandboxed tools inside the air-gapped container.
 """
 
 from __future__ import annotations
@@ -34,14 +43,36 @@ FORBIDDEN_SHELL_TOKENS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
 ALLOWED_COMMANDS: dict[str, set[str] | None] = {
     "pytest": None,
     "ls": None,
-    "git": {"status", "diff", "log", "branch"},
+    "git": {"status", "diff", "log"},
     "python": {"-m", "--version"},
     "python3": {"-m", "--version"},
 }
 
+FORBIDDEN_GIT_FLAG_PREFIXES = (
+    "--no-index",
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "--git-dir",
+    "--work-tree",
+    "-c",
+    "-C",
+)
+
 ALLOWED_PYTHON_MODULES: set[str] = {"pytest", "py_compile", "unittest"}
 
 MUTATING_TOOLS: set[str] = {"edit_file"}
+
+BLOCKED_SECRET_NAMES: set[str] = {
+    ".env",
+    "id_rsa",
+    "id_ed25519",
+    "credentials.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+}
+BLOCKED_SECRET_SUFFIXES: tuple[str, ...] = (".pem", ".key", ".p12", ".pfx", ".kdbx")
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -210,7 +241,7 @@ class HardenedToolbox:
         self.max_output_chars = max_output_chars
 
     def resolve_safe_path(self, raw_path: str) -> Path:
-        """Resolve a user/model path and reject anything outside workspace_root (including symlinks)."""
+        """Resolve a user/model path and reject escapes outside workspace_root or secret files."""
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise SecurityPolicyError("file_path must be a non-empty string")
         candidate = Path(raw_path)
@@ -219,6 +250,16 @@ class HardenedToolbox:
         resolved = candidate.resolve()
         if not resolved.is_relative_to(self.workspace_root):
             raise SecurityPolicyError(f"path outside workspace jail: {raw_path}")
+
+        rel_parts = resolved.relative_to(self.workspace_root).parts
+        lower_name = resolved.name.lower()
+        if (
+            lower_name in BLOCKED_SECRET_NAMES
+            or lower_name.startswith(".env.")
+            or lower_name.endswith(BLOCKED_SECRET_SUFFIXES)
+            or (len(rel_parts) >= 2 and rel_parts[0].lower() == ".git" and rel_parts[1].lower() == "config")
+        ):
+            raise SecurityPolicyError(f"access to secret or credential file blocked: {raw_path}")
         return resolved
 
     def validate_command(self, raw_cmd: str) -> list[str]:
@@ -253,31 +294,70 @@ class HardenedToolbox:
                 mod = argv[2] if len(argv) > 2 else "<none>"
                 raise SecurityPolicyError(f"python module not in allowlist: {mod}")
 
-        # Prevent path arguments from escaping the workspace via '..', absolute paths, or git --no-index
+        # Prevent path traversal, symlink escapes, flag-embedded paths (--output=...), and dangerous git flags
         for token in argv[1:]:
-            if binary == "git" and token == "--no-index":
-                raise SecurityPolicyError("git --no-index is not allowed")
-            token_path = Path(token)
-            if ".." in token_path.parts:
-                raise SecurityPolicyError(f"parent directory traversal not allowed in command arg: {token}")
-            if token.startswith(("/", "\\")) or token_path.is_absolute():
-                resolved = token_path.resolve()
+            if binary == "git":
+                flag_name = token.split("=", 1)[0]
+                if flag_name in FORBIDDEN_GIT_FLAG_PREFIXES or token.startswith(FORBIDDEN_GIT_FLAG_PREFIXES):
+                    raise SecurityPolicyError(f"forbidden git flag not allowed: {token}")
+
+            # Inspect both bare tokens and `--flag=VALUE` suffixes for workspace escape
+            candidate_values = [token.split("=", 1)[1]] if (token.startswith("-") and "=" in token) else [token]
+            for val in candidate_values:
+                if not val or (token.startswith("-") and "=" not in token):
+                    continue
+                val_path = Path(val)
+                if ".." in val_path.parts:
+                    raise SecurityPolicyError(f"parent directory traversal not allowed in command arg: {token}")
+                if val.startswith(("/", "\\")) or val_path.is_absolute():
+                    resolved = val_path.resolve()
+                else:
+                    resolved = (self.workspace_root / val_path).resolve()
                 if not resolved.is_relative_to(self.workspace_root):
-                    raise SecurityPolicyError(f"absolute path outside workspace jail not allowed: {token}")
+                    raise SecurityPolicyError(f"path outside workspace jail not allowed in command arg: {token}")
 
         # Normalize python executable to current interpreter for portability
         if binary in ("python", "python3"):
             argv[0] = sys.executable
         elif binary == "pytest":
             argv = [sys.executable, "-m", "pytest", *argv[1:]]
+        elif binary == "git":
+            # Disable external diff drivers & fsmonitor hooks from untrusted repo .git/config
+            argv = ["git", "-c", "core.fsmonitor=false", "-c", "diff.external=", *argv[1:]]
 
         return argv
+
+    def _safe_subprocess_env(self) -> dict[str, str]:
+        """Minimal allowlisted environment so API keys and DB secrets never leak into subprocesses."""
+        env: dict[str, str] = {
+            "PATH": os.environ.get("PATH", ""),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        for key in (
+            "SYSTEMROOT",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "VIRTUAL_ENV",
+            "PYTHONPATH",
+        ):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        return env
 
     def read_file(self, file_path: str) -> str:
         target = self.resolve_safe_path(file_path)
         if not target.exists() or not target.is_file():
             return f"ERROR: file not found: {file_path}"
-        content = target.read_text(encoding="utf-8")
+        with target.open("r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read(self.max_output_chars + 1)
         if len(content) > self.max_output_chars:
             return content[: self.max_output_chars] + "\n[TRUNCATED]"
         return content
@@ -303,9 +383,11 @@ class HardenedToolbox:
         proc = subprocess.run(
             argv,
             cwd=str(self.workspace_root),
+            env=self._safe_subprocess_env(),
             shell=False,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=COMMAND_TIMEOUT_SECONDS,
             check=False,
         )
@@ -328,7 +410,7 @@ class HardenedToolbox:
             if name == "run_command":
                 return self.run_command(arguments["cmd"])
             return f"ERROR: unknown tool: {name}"
-        except (KeyError, TypeError, SecurityPolicyError, subprocess.TimeoutExpired, OSError) as exc:
+        except (KeyError, TypeError, ValueError, SecurityPolicyError, subprocess.TimeoutExpired, OSError) as exc:
             return f"ERROR: {exc}"
 
 

@@ -15,8 +15,8 @@ ARABIC_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06
 TATWEEL_RE = re.compile(r"\u0640+")
 WHITESPACE_RE = re.compile(r"\s+")
 
-# Keep Arabic letters, Latin letters, digits, hyphens/underscores inside SKUs (e.g. ATL-SHIRT-L-NVY)
-TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*|[\u0621-\u064a0-9]+")
+# Keep Arabic + Iraqi/Persian letters (پ چ ژ گ), Latin letters, digits, hyphens/underscores inside SKUs
+TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*|[\u0621-\u064a\u067e\u0686\u0698\u06af0-9]+")
 
 CHAR_MAP = str.maketrans(
     {
@@ -28,6 +28,9 @@ CHAR_MAP = str.maketrans(
         "ى": "ي",
         "ؤ": "و",
         "ئ": "ي",
+        # Persian/Iraqi keyboard variants -> standard Arabic letters
+        "\u06a9": "\u0643",  # ک -> ك
+        "\u06cc": "\u064a",  # ی -> ي
         # Eastern Arabic-Indic digits -> ASCII digits
         "٠": "0",
         "١": "1",
