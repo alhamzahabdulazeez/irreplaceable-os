@@ -1,8 +1,17 @@
 # irreplaceable-os — المستودع المرافق لكتاب «المهندس الذي لا يُستبدَل» (إصدار 2027)
 
+[![Verification CI](https://github.com/alhamzahabdulazeez/irreplaceable-os/actions/workflows/ci.yml/badge.svg)](https://github.com/alhamzahabdulazeez/irreplaceable-os/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/pytest-56%2F56%20passing-brightgreen)](#البدء-السريع-بعد-استنساخ-المستودع)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](#البدء-السريع-بعد-استنساخ-المستودع)
+[![MCP](https://img.shields.io/badge/MCP-2025--06--18-gold)](mcp-server/atlas_mcp.py)
+[![OWASP Agentic](https://img.shields.io/badge/OWASP%20Agentic-2026-crimson)](security-and-cost/dual_llm.py)
+
 مرحباً بك في المستودع الهندسي المرافق لكتاب **المهندس الذي لا يُستبدَل: دستور بناء الأنظمة وقيادة وكلاء الذكاء الاصطناعي** للمؤلف **الحمزه فارس عبدالعزيز** (`Alhamzah Faris Abdulazeez`).
 
-> **احصل على الإصدار التجاري الكامل (209 صفحات • 27 فصلاً • 8 مناورات إنتاجية • 22 قالباً):** [تحميل النسخة الكاملة من المتجر الرسمي](https://payhip.com/b/OcWhw) • [صفحة المتجر الكاملة](https://payhip.com/AlhamzahFarisAbdulazeez)
+> **احصل على الإصدار التجاري الكامل (209 صفحات • 27 فصلاً • 8 مناورات إنتاجية • 22 قالباً):** [شراء النسخة الكاملة من المتجر الرسمي ($15 عرض الإطلاق)](https://payhip.com/b/OcWhw) • [صفحة المتجر الكاملة](https://payhip.com/AlhamzahFarisAbdulazeez)
+
+**المحاور الهندسية:** `هندسة السياق (AGENTS.md / SKILL.md)` • `وكلاء البرمجة المحصّنون (HITL / Docker)` • `خوادم MCP` • `البحث العربي الهجين (RAG + pgvector + RRF)` • `بوابات التقييم (promptfoo CI)` • `أمن الوكلاء (OWASP Agentic 2026 / Dual-LLM / PII)` • `هندسة الكلفة (Cascade Routing)`
 
 هذا المستودع هو الجزء التطبيقي القابل للتشغيل من الكتاب، ومبني حول المشروع الموحّد **منصة «أطلس» (`Atlas Commerce`)** لإدارة المخزون والفوترة متعددة الفروع ودعم العملاء بالذكاء الاصطناعي.
 
